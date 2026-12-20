@@ -44,9 +44,12 @@ function visitor() {
       cookies.set(key, value.join('='))
     }
     const data = response.status === 204 ? undefined : await response.json()
-    assert.equal(response.status, status, method + ' ' + path + (data?.error ? ': ' + data.error : ''))
+    const allowedStatuses = Array.isArray(status) ? status : [status]
+    assert.ok(allowedStatuses.includes(response.status),
+      method + ' ' + path + ' returned ' + response.status + ', expected ' + allowedStatuses.join(' or ') +
+      (data?.error ? ': ' + data.error : ''))
     if (data?.csrfToken) csrfToken = data.csrfToken
-    return { data, setCookies }
+    return { data, setCookies, status: response.status }
   }
 }
 
@@ -73,9 +76,33 @@ async function create(request, overrides) {
   return data.report
 }
 
-const claimBody = index => ({ proof: 'The inside cover has a small ' + index + ' decal.', handoff: 'Library information desk' })
+const claimBody = (index, observedType = 'lost') => ({
+  proof: 'The item has a small ' + index + ' decal.',
+  handoff: 'Information desk by the ' + index + ' campus noticeboard',
+  observedType
+})
 const reportPath = report => '/reports/' + report.id
 const claimPath = (report, claim) => reportPath(report) + '/claims/' + claim.id
+
+function storedReport(report) {
+  return mongoose.connection.collection('reports').findOne({ _id: new mongoose.Types.ObjectId(report.id) })
+}
+
+function assertPublicReport(report) {
+  assert.deepEqual(Object.keys(report).sort(), [
+    'area', 'category', 'createdAt', 'date', 'description', 'id', 'owner', 'status', 'title', 'type'
+  ])
+  assert.deepEqual(Object.keys(report.owner).sort(), ['id', 'name'])
+}
+
+function assertNoPrivateClaimData(response, claims) {
+  const serialized = JSON.stringify(response)
+  for (const claim of claims) {
+    for (const value of [claim.id, claim.proof, claim.handoff, claim.claimant.id, claim.claimant.name]) {
+      assert.ok(!serialized.includes(value), 'Private claim data appeared in a public response')
+    }
+  }
+}
 
 test('authentication protects reports and validates CSRF and credentials', async () => {
   const request = visitor()
@@ -122,6 +149,8 @@ test('report CRUD rejects invalid input and edits from another student', async (
   await request('GET', '/reports/invalid', { status: 400 })
   await other('PATCH', path, { body: draft({ title: 'A forged title' }), status: 403 })
   await other('DELETE', path, { status: 403 })
+  await request('PATCH', path, { body: { date: '9999-12-31' }, status: 400 })
+  assert.equal((await storedReport(report)).date, report.date)
   await request('PATCH', path, { body: draft({ title: 'A navy field notebook' }) })
   const lists = [
     ['/reports?q=spiral&category=Books%20%26%20Stationery&type=lost&area=Science%20Block&status=open', true],
@@ -135,6 +164,8 @@ test('report CRUD rejects invalid input and edits from another student', async (
   assert.ok((await request('GET', '/reports?view=mine')).data.reports.some(entry => entry.id === report.id))
   await request('DELETE', path, { status: 204 })
   await request('GET', path, { status: 404 })
+  await request('PATCH', path, { body: { title: 'A missing report' }, status: 404 })
+  await other('POST', path + '/claims', { body: claimBody('grey', report.type), status: 404 })
 })
 
 test('private claims enforce ownership, privacy and simultaneous acceptance', async () => {
@@ -145,36 +176,54 @@ test('private claims enforce ownership, privacy and simultaneous acceptance', as
   const report = await create(owner, { type: 'found', title: 'Graphite scientific calculator' })
   const path = reportPath(report)
   const submit = path + '/claims'
-  await owner('POST', submit, { body: claimBody('orange'), status: 403 })
-  await claimantA('POST', submit, { body: { ...claimBody('blue'), claimant: userB.id }, status: 400 })
-  await claimantA('POST', submit, { body: claimBody('blue'), status: 201 })
-  await claimantA('POST', submit, { body: claimBody('blue'), status: 409 })
-  await claimantB('POST', submit, { body: claimBody('green'), status: 201 })
+  const blue = claimBody('blue', report.type)
+  const green = claimBody('green', report.type)
+  await owner('POST', submit, { body: claimBody('orange', report.type), status: 403 })
+  await claimantA('POST', submit, { body: { ...blue, claimant: userB.id }, status: 400 })
+  const submissionA = (await claimantA('POST', submit, { body: blue, status: 201 })).data.report
+  await claimantA('POST', submit, { body: blue, status: 409 })
+  const submissionB = (await claimantB('POST', submit, { body: green, status: 201 })).data.report
 
   const { data } = await owner('GET', path)
   assert.equal(data.report.status, 'open')
+  assert.equal(data.report.claims.length, 2)
   const one = data.report.claims.find(claim => claim.claimant.id === userA.id)
   const two = data.report.claims.find(claim => claim.claimant.id === userB.id)
-  assert.equal(one.proof, claimBody('blue').proof)
-  assert.equal(two.handoff, claimBody('green').handoff)
-  const author = (await claimantA('GET', path)).data.report
-  assert.deepEqual(author.claims.map(claim => claim.id), [one.id])
+  for (const [claim, input, submission, claimant, hidden] of [
+    [one, blue, submissionA, claimantA, two],
+    [two, green, submissionB, claimantB, one]
+  ]) {
+    assert.equal(claim.proof, input.proof)
+    assert.equal(claim.handoff, input.handoff)
+    const detail = (await claimant('GET', path)).data.report
+    for (const response of [submission, detail]) {
+      assert.deepEqual(response.claims, [claim])
+      assertNoPrivateClaimData(response, [hidden])
+    }
+  }
   const unrelated = (await stranger('GET', path)).data.report
-  assert.equal(unrelated.claims?.length ?? 0, 0)
-  assert.ok(!JSON.stringify(unrelated).includes(one.proof))
-  assert.ok(!JSON.stringify((await owner('GET', '/reports')).data).includes(one.proof))
-  assert.ok((await claimantA('GET', '/reports?view=claims')).data.reports.some(entry => entry.id === report.id))
+  assert.deepEqual(unrelated.claims, [])
+  assertNoPrivateClaimData(unrelated, [one, two])
+  for (const [request, listing] of [
+    [owner, '/reports'], [stranger, '/reports'], [claimantA, '/reports?view=claims']
+  ]) {
+    const { data: { reports } } = await request('GET', listing)
+    assert.ok(reports.some(entry => entry.id === report.id))
+    reports.forEach(assertPublicReport)
+    assertNoPrivateClaimData(reports, [one, two])
+  }
   assert.ok(!(await stranger('GET', '/reports?view=claims')).data.reports.some(entry => entry.id === report.id))
   await claimantA('PATCH', claimPath(report, one), { body: { action: 'accept' }, status: 403 })
+  await stranger('PATCH', claimPath(report, one), { body: { action: 'decline' }, status: 403 })
+  assert.equal((await storedReport(report)).claims.find(claim => String(claim._id) === one.id).status, 'pending')
 
-  const accept = claim => owner('PATCH', claimPath(report, claim), { body: { action: 'accept' } })
-  const results = await Promise.allSettled([accept(one), accept(two)])
-  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1)
-  assert.equal(results.find(result => result.status === 'rejected').reason.actual, 409)
+  const accept = claim => owner('PATCH', claimPath(report, claim), { body: { action: 'accept' }, status: [200, 409] })
+  const results = await Promise.all([accept(one), accept(two)])
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409])
   const reserved = (await owner('GET', path)).data.report
   assert.equal(reserved.status, 'reserved')
   assert.equal(reserved.claims.filter(claim => claim.status === 'accepted').length, 1)
-  await claimantA('POST', submit, { body: claimBody('pink'), status: 409 })
+  await claimantA('POST', submit, { body: claimBody('pink', report.type), status: 409 })
   await owner('PATCH', path, { body: draft(), status: 409 })
   await owner('DELETE', path, { status: 409 })
   const winner = reserved.claims.find(claim => claim.status === 'accepted')
@@ -206,7 +255,9 @@ test('owner can decline, reopen a failed handoff, then complete a return persist
     if (index === 'red') {
       reopenedId = pending.id
       assert.equal((await changeStatus('reopen', reopenedId)).data.report.status, 'open')
-      assert.ok((await listClaims()).some(claim => claim.id === pending.id && claim.status !== 'accepted'))
+      assert.ok((await listClaims()).some(claim => claim.id === pending.id && claim.status === 'cancelled'))
+      await owner('PATCH', path, { body: { type: 'found' }, status: 409 })
+      await owner('PATCH', path, { body: { description: 'Left beside the entrance desk.' } })
     }
   }
   await claimant('PATCH', path + '/status', { body: { action: 'return', claimId: acceptedId }, status: 403 })
@@ -215,6 +266,7 @@ test('owner can decline, reopen a failed handoff, then complete a return persist
   assert.equal((await owner('GET', path)).data.report.status, 'reserved')
   assert.equal((await changeStatus('return', acceptedId)).data.report.status, 'returned')
   await changeStatus('reopen', acceptedId, 409)
+  await owner('PATCH', path, { body: { description: 'An attempted update after return.' }, status: 409 })
   await owner('DELETE', path, { status: 409 })
 
   await mongoose.disconnect()
@@ -224,8 +276,109 @@ test('owner can decline, reopen a failed handoff, then complete a return persist
   assert.ok(data.report.claims.some(claim => claim.proof === claimBody('purple').proof))
 })
 
+test('concurrent reopen and return leave a consistent report and claim state', async () => {
+  const { request: owner } = await register('Jai Shah')
+  const { request: claimantA } = await register('Kiran Rao')
+  const { request: claimantB } = await register('Meera Das')
+  const report = await create(owner)
+  const path = reportPath(report)
+  const submit = async (request, index) => {
+    const { data } = await request('POST', path + '/claims', { body: claimBody(index), status: 201 })
+    return data.report.claims[0]
+  }
+  const winner = await submit(claimantA, 'violet')
+  const other = await submit(claimantB, 'crimson')
+  await owner('PATCH', claimPath(report, winner), { body: { action: 'accept' } })
+
+  const [reopen, returned] = await Promise.all(['reopen', 'return'].map(action =>
+    owner('PATCH', path + '/status', { body: { action, claimId: winner.id }, status: [200, 409] })))
+  assert.deepEqual([reopen.status, returned.status].sort(), [200, 409])
+
+  const persisted = await storedReport(report)
+  const savedStatuses = Object.fromEntries(persisted.claims.map(claim => [String(claim._id), claim.status]))
+  const reopened = reopen.status === 200
+  assert.equal(persisted.status, reopened ? 'open' : 'returned')
+  assert.deepEqual(savedStatuses, {
+    [winner.id]: reopened ? 'cancelled' : 'completed',
+    [other.id]: reopened ? 'pending' : 'cancelled'
+  })
+})
+
+test('concurrent submissions from one student leave exactly one active claim', async () => {
+  const { request: owner } = await register('Patel Gill')
+  const { request: claimant, user } = await register('Ketan Sen')
+  const report = await create(owner)
+  const submit = reportPath(report) + '/claims'
+  const results = await Promise.all(['aqua', 'magenta'].map(index =>
+    claimant('POST', submit, { body: claimBody(index), status: [201, 409] })))
+  assert.deepEqual(results.map(result => result.status).sort(), [201, 409])
+  const acceptedRequest = results.find(result => result.status === 201).data.report.claims[0]
+  const persisted = await storedReport(report)
+  assert.equal(persisted.status, 'open')
+  assert.deepEqual(persisted.claims.map(claim => ({
+    id: String(claim._id), claimantId: String(claim.claimant.id), status: claim.status
+  })), [{ id: acceptedRequest.id, claimantId: user.id, status: 'pending' }])
+})
+
+test('pending claims block report edits and claim history keeps the type locked', async () => {
+  const { request: owner } = await register('Arjun Kapoor')
+  const { request: claimant } = await register('Diya Gupta')
+  for (const [originalType, correctedType] of [['lost', 'found'], ['found', 'lost']]) {
+    const report = await create(owner, { type: originalType })
+    const path = reportPath(report)
+    const corrected = await owner('PATCH', path, { body: { type: correctedType, title: 'Corrected title' } })
+    assert.equal(corrected.data.report.type, correctedType)
+
+    const submit = path + '/claims'
+    const { observedType, ...details } = claimBody('white', originalType)
+    await claimant('POST', submit, { body: details, status: 400 })
+    await claimant('POST', submit, { body: { ...details, observedType: 'invented' }, status: 400 })
+    await claimant('POST', submit, { body: { ...details, observedType }, status: 409 })
+    assert.deepEqual((await storedReport(report)).claims, [])
+    await claimant('POST', submit, { body: claimBody('white', correctedType), status: 201 })
+
+    const pending = await storedReport(report)
+    await owner('PATCH', path, { body: { type: originalType }, status: 409 })
+    await owner('PATCH', path, { body: { description: 'An attempted edit of a claimed item.' }, status: 409 })
+    await claimant('PATCH', path, { body: { description: 'An unauthorized edit.' }, status: 403 })
+    assert.deepEqual(await storedReport(report), pending)
+
+    const claim = { id: String(pending.claims[0]._id) }
+    await owner('PATCH', claimPath(report, claim), { body: { action: 'decline' } })
+    await owner('PATCH', path, { body: { description: 'Updated after the claim was declined.' } })
+    await owner('PATCH', path, { body: { title: 'Corrected title again', type: correctedType } })
+    await owner('PATCH', path, { body: { type: originalType }, status: 409 })
+    const edited = await storedReport(report)
+    assert.equal(edited.type, correctedType)
+    assert.equal(edited.title, 'Corrected title again')
+    assert.equal(edited.description, 'Updated after the claim was declined.')
+    assert.equal(edited.claims[0].status, 'declined')
+  }
+})
+
+test('first claim and report type edit cannot both succeed', async () => {
+  const { request: owner } = await register('Anil Joshi')
+  const { request: claimant } = await register('Neha Verma')
+  const report = await create(owner)
+  const path = reportPath(report)
+  const [edit, claim] = await Promise.all([
+    owner('PATCH', path, { body: { type: 'found' }, status: [200, 409] }),
+    claimant('POST', path + '/claims', { body: claimBody('black'), status: [201, 409] })
+  ])
+  const persisted = await storedReport(report)
+  if (edit.status === 200) {
+    assert.equal(claim.status, 409)
+    assert.equal(persisted.type, 'found')
+    assert.deepEqual(persisted.claims, [])
+  } else {
+    assert.equal(claim.status, 201)
+    assert.equal(persisted.type, 'lost')
+    assert.deepEqual(persisted.claims.map(item => item.status), ['pending'])
+  }
+})
+
 test('possible matches return explained public candidates only', async () => {
-  const { request } = await register('Ruth Sen')
+  const { request, user } = await register('Ruth Sen')
   const { request: other } = await register('Vipul Nath')
   const source = await create(request, { title: 'Maroon linen backpack', category: 'Bags' })
   const top = await create(other, { title: 'Found maroon linen backpack', type: 'found', category: 'Bags' })
@@ -233,11 +386,14 @@ test('possible matches return explained public candidates only', async () => {
   await create(other, { title: source.title, category: 'Bags' })
   await create(other, { title: source.title, type: 'found', category: 'Clothing' })
 
-  await request('POST', reportPath(top) + '/claims', { body: claimBody('silver'), status: 201 })
+  const submission = await request('POST', reportPath(top) + '/claims', { body: claimBody('silver', top.type), status: 201 })
+  const claim = submission.data.report.claims[0]
+  assert.deepEqual(claim.claimant, user)
   const { data } = await request('GET', reportPath(source) + '/matches')
   assert.deepEqual(data.matches.map(match => match.report.id), [top.id, second.id])
   assert.ok(data.matches[0].score > data.matches[1].score)
-  assert.ok(data.matches.every(match => match.reasons.length && !('claims' in match.report)))
-  assert.ok(!JSON.stringify(data).includes(claimBody('silver').proof))
+  assert.ok(data.matches.every(match => match.reasons.length))
+  data.matches.forEach(({ report }) => assertPublicReport(report))
+  assertNoPrivateClaimData(data, [claim])
   assert.ok(!JSON.stringify(data).includes('@campuslost.example'))
 })

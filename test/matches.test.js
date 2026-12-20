@@ -30,6 +30,25 @@ test('ranking counts distinct shared title words and reports why a match appears
   ])
 })
 
+test('ranking preserves complete Hindi words and counts repeated words once', () => {
+  const lost = { ...source, title: 'किताब', category: 'Books & Stationery' }
+  const found = { ...lost, id: 'found', type: 'found', area: 'Science Block' }
+  const repeated = { ...found, title: 'किताब, किताब!' }
+  const reasons = ['Shared title words: किताब']
+
+  assert.deepEqual(rankMatches(lost, [found]), [{ report: found, score: 2, reasons }])
+  assert.deepEqual(rankMatches(lost, [repeated]), [{ report: repeated, score: 2, reasons }])
+})
+
+test('ranking preserves complete Telugu words when matching a found source to a lost report', () => {
+  const found = { ...source, type: 'found', title: 'పుస్తకం', category: 'Books & Stationery' }
+  const lost = { ...found, id: 'lost', type: 'lost', area: 'Science Block' }
+
+  assert.deepEqual(rankMatches(found, [lost]), [
+    { report: lost, score: 2, reasons: ['Shared title words: పుస్తకం'] },
+  ])
+})
+
 test('ranking excludes closed, same-type, different-category and unrelated reports', () => {
   const candidates = [
     candidate('reserved', { status: 'reserved' }),

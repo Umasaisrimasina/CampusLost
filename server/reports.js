@@ -1,5 +1,6 @@
 import mongoose from 'mongoose'
 import { Router } from 'express'
+import { TYPES } from '../shared/constants.js'
 import { requireCsrf, studentResponse } from './auth.js'
 import { Report } from './models.js'
 import { rankMatches } from './matches.js'
@@ -51,10 +52,19 @@ function findReport(id) {
   return Report.findById(id).select('+claims').lean()
 }
 
-async function checkOwner(reportId, userId) {
-  const report = await Report.findById(reportId).select('owner').lean()
+async function checkOwner(reportId, userId, editFields) {
+  const report = await Report.findById(reportId)
+    .select(editFields ? 'owner status type +claims' : 'owner').lean()
   if (!report) fail(404, 'Report not found.')
   if (!isOwner(report, userId)) fail(403, 'Only the report owner can do that.')
+  if (editFields && report.status === 'open') {
+    if (report.claims.some(claim => claim.status === 'pending')) {
+      fail(409, 'Resolve pending claims before editing this report.')
+    }
+    if (editFields.type && editFields.type !== report.type && report.claims.length) {
+      fail(409, 'The report type cannot change after a claim has been submitted.')
+    }
+  }
   fail(409, 'The report or claim has changed. Refresh and try again.')
 }
 
@@ -110,12 +120,17 @@ reportsRouter.patch('/:id', requireCsrf, async (req, res) => {
   const { id } = req.params
   const userId = req.user._id
   const fields = reportInput(req.body, true)
+  const filter = { _id: id, 'owner.id': userId, status: 'open', 'claims.status': { $ne: 'pending' } }
+  if (fields.type) {
+    // An unchanged type is valid even when completed claim history remains.
+    filter.$or = [{ type: fields.type }, { 'claims.0': { $exists: false } }]
+  }
   const report = await Report.findOneAndUpdate(
-    { _id: id, 'owner.id': userId, status: 'open' },
+    filter,
     { $set: fields },
     { returnDocument: 'after', runValidators: true }
   ).select('+claims').lean()
-  if (!report) await checkOwner(id, userId)
+  if (!report) await checkOwner(id, userId, fields)
   sendReport(res, report, userId)
 })
 
@@ -128,9 +143,10 @@ reportsRouter.delete('/:id', requireCsrf, async (req, res) => {
 })
 
 reportsRouter.post('/:id/claims', requireCsrf, async (req, res) => {
-  expectFields(req.body, ['proof', 'handoff'])
+  expectFields(req.body, ['proof', 'handoff', 'observedType'])
   const proof = requiredText(req.body.proof, 'Distinguishing detail', 600)
   const handoff = requiredText(req.body.handoff, 'Suggested handoff location', 120)
+  const observedType = option(req.body.observedType, TYPES, 'report type observed before claiming')
   const { id } = req.params
   const userId = req.user._id
   const activeClaim = { 'claimant.id': userId, status: { $in: activeClaimStatuses } }
@@ -138,6 +154,7 @@ reportsRouter.post('/:id/claims', requireCsrf, async (req, res) => {
     {
       _id: id,
       status: 'open',
+      type: observedType,
       'owner.id': { $ne: userId },
       claims: { $not: { $elemMatch: activeClaim } },
       [`claims.${maxClaims - 1}`]: { $exists: false }
@@ -150,6 +167,9 @@ reportsRouter.post('/:id/claims', requireCsrf, async (req, res) => {
     if (!current) fail(404, 'Report not found.')
     if (isOwner(current, userId)) fail(403, 'You cannot claim your own report.')
     if (current.status !== 'open') fail(409, 'This report is no longer open for claims.')
+    if (current.type !== observedType) {
+      fail(409, 'The report type has changed. Reopen the report before submitting a claim.')
+    }
     if (current.claims.some(claim => claim.claimant.id.equals(userId) && activeClaimStatuses.includes(claim.status))) {
       fail(409, 'You already have an active claim on this report.')
     }

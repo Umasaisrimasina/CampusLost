@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useReducer, useRef, useState } from 'react'
 import { ArrowRight, Info, X } from 'lucide-react'
 import { AREAS, CATEGORIES, campusToday } from '../shared/constants.js'
 
@@ -31,22 +31,22 @@ export function Dialog({ title, close, children, wide = false }) {
 
 export function useSubmission(action) {
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [failure, setFailure] = useState(null)
   async function submit(event) {
     event.preventDefault()
     if (busy) return
     const data = Object.fromEntries(new FormData(event.currentTarget))
     setBusy(true)
-    setError('')
+    setFailure(null)
     try {
       await action(data)
-    } catch (failure) {
-      setError(failure.message)
+    } catch (error) {
+      setFailure(error)
     } finally {
       setBusy(false)
     }
   }
-  return { busy, error, submit }
+  return { busy, error: failure?.message, conflict: failure?.status === 409, submit }
 }
 
 export function AuthForm({ onAuthenticate }) {
@@ -81,16 +81,26 @@ function Options({ values }) {
   return values.map(value => <option key={value} value={value}>{value}</option>)
 }
 
-export function ReportForm({ report, save, close }) {
-  const { busy, error, submit } = useSubmission(save)
+export function ReportForm({ report, save, close, reload }) {
+  const { busy, error, conflict, submit } = useSubmission(save)
+  const [, refreshDate] = useReducer(value => value + 1, 0)
+  const today = campusToday()
+  const initialDate = useRef(report?.date ?? today)
+  const typeLocked = report?.claims?.length > 0
+  useEffect(() => {
+    window.addEventListener('focus', refreshDate)
+    return () => window.removeEventListener('focus', refreshDate)
+  }, [])
+
   return (
     <form className="stack" onSubmit={submit}>
       <ErrorMessage error={error} />
-      <fieldset className="type-choice">
+      <fieldset className="type-choice" disabled={typeLocked} aria-describedby={typeLocked ? 'report-type-hint' : undefined}>
         <legend>What happened?</legend>
         <label><input type="radio" name="type" value="lost" defaultChecked={report?.type !== 'found'} /> I lost an item</label>
         <label><input type="radio" name="type" value="found" defaultChecked={report?.type === 'found'} /> I found an item</label>
       </fieldset>
+      {typeLocked && <p className="hint-box" id="report-type-hint"><Info size={17} /> The report type is fixed once a claim has been submitted.</p>}
       <label>Title<input name="title" placeholder="e.g. Black umbrella" defaultValue={report?.title} maxLength={80} required /></label>
       <div className="form-row">
         <label>Category<select name="category" aria-label="Category" defaultValue={report?.category ?? ''} required>
@@ -100,20 +110,21 @@ export function ReportForm({ report, save, close }) {
           <option value="" disabled>Select an area</option><Options values={AREAS} />
         </select></label>
       </div>
-      <label>Date lost or found<input type="date" name="date" defaultValue={report?.date ?? campusToday()} max={campusToday()} required /></label>
+      <label>Date lost or found<input type="date" name="date" defaultValue={initialDate.current} max={today} required /></label>
       <label>Description<textarea name="description" rows={3} maxLength={600} required defaultValue={report?.description}
         placeholder="Describe the item and the general area." aria-describedby="public-report-hint" /></label>
       <p className="hint-box" id="public-report-hint"><Info size={17} /> Reports are visible to signed-in students. Leave out contact information and identifying details someone could use to claim the item.</p>
       <div className="form-actions">
         <button type="button" className="button secondary" onClick={close}>Cancel</button>
+        {conflict && reload && <button type="button" className="button secondary" onClick={reload}>View latest report</button>}
         <button className="button primary" disabled={busy}>{busy ? 'Saving…' : report ? 'Save changes' : 'Publish report'}</button>
       </div>
     </form>
   )
 }
 
-export function ClaimForm({ send, cancel }) {
-  const { busy, error, submit } = useSubmission(send)
+export function ClaimForm({ send, cancel, reload }) {
+  const { busy, error, conflict, submit } = useSubmission(send)
   return (
     <form className="stack claim-form" onSubmit={submit}>
       <h3>Send a private claim</h3>
@@ -124,6 +135,7 @@ export function ClaimForm({ send, cancel }) {
       <p className="hint-box"><Info size={17} /> Suggest meeting at a staffed campus desk.</p>
       <div className="form-actions">
         <button type="button" className="button secondary" onClick={cancel}>Cancel</button>
+        {conflict && <button type="button" className="button secondary" onClick={reload}>View latest report</button>}
         <button className="button primary" disabled={busy}>{busy ? 'Sending…' : 'Submit claim'}</button>
       </div>
     </form>

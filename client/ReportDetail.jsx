@@ -50,6 +50,7 @@ export default function ReportDetail({ id, user, close, open, edit, read, mutate
   const [busy, setBusy] = useState(false)
   const [claimForm, setClaimForm] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [revision, setRevision] = useState(0)
   const path = '/reports/' + id
   useEffect(() => {
     const controller = new AbortController()
@@ -57,7 +58,7 @@ export default function ReportDetail({ id, user, close, open, edit, read, mutate
       .then(result => setReport(result.report))
       .catch(failure => { if (!controller.signal.aborted) setError(failure.message) })
     return () => controller.abort()
-  }, [path, read])
+  }, [path, read, revision])
 
   async function run(suffix, method, data, notice) {
     setBusy(true)
@@ -75,13 +76,20 @@ export default function ReportDetail({ id, user, close, open, edit, read, mutate
     }
   }
   async function sendClaim(data) {
-    const result = await mutate(path + '/claims', 'POST', data)
+    const result = await mutate(path + '/claims', 'POST', { ...data, observedType: report.type })
     setReport(result.report)
     setClaimForm(false)
     changed('Private claim submitted.')
   }
+  function reload() {
+    setClaimForm(false)
+    setReport(null)
+    setError('')
+    setRevision(value => value + 1)
+  }
   const owner = user.id === report?.owner.id
-  const hasActiveClaim = report?.claims?.some(claim => ['pending', 'accepted'].includes(claim.status))
+  const hasPendingClaims = report?.claims?.some(claim => claim.status === 'pending')
+  const hasActiveClaim = hasPendingClaims || report?.claims?.some(claim => claim.status === 'accepted')
   const acceptedClaim = owner && report.claims?.find(claim => claim.status === 'accepted')
   return <Dialog title={report?.title || 'Report details'} close={close} wide>
     <ErrorMessage error={error} />
@@ -99,7 +107,8 @@ export default function ReportDetail({ id, user, close, open, edit, read, mutate
           <button className="button secondary" onClick={() => setConfirmDelete(false)} disabled={busy}>Keep report</button>
           <button className="button danger" onClick={() => run('', 'DELETE', undefined, 'Report deleted.')} disabled={busy}>Confirm delete</button>
         </> : <>
-          <button className="button secondary" onClick={() => edit(report)} disabled={busy}>Edit report</button>
+          {hasPendingClaims ? <p>Resolve pending claims before editing this report.</p> :
+            <button className="button secondary" onClick={() => edit(report)} disabled={busy}>Edit report</button>}
           <button className="button secondary destructive-text" onClick={() => setConfirmDelete(true)} disabled={busy}>Delete report</button>
         </>}
       </div>}
@@ -110,7 +119,7 @@ export default function ReportDetail({ id, user, close, open, edit, read, mutate
       </div>}
       {!owner && report.status === 'open' && !hasActiveClaim && !claimForm &&
         <button className="button primary" onClick={() => setClaimForm(true)}>{report.type === 'lost' ? 'I found this' : 'This is mine'}</button>}
-      {claimForm && <ClaimForm send={sendClaim} cancel={() => setClaimForm(false)} />}
+      {claimForm && <ClaimForm send={sendClaim} cancel={() => setClaimForm(false)} reload={reload} />}
       <Claims report={report} owner={owner} run={run} busy={busy} />
       {report.status === 'open' && <Matches key={report.id} report={report} open={open} read={read} />}
     </>}

@@ -142,7 +142,7 @@ export default function App() {
     </main>
     <footer className="site-footer"><div><Brand /><p>Campus lost &amp; found</p></div></footer>
     {user && modal?.kind === 'form' && <Dialog title={modal.report ? 'Edit report' : 'Report an item'} close={close}>
-      <ReportForm report={modal.report} save={save} close={close} />
+      <ReportForm report={modal.report} save={save} close={close} reload={modal.report ? () => openReport(modal.report.id) : undefined} />
     </Dialog>}
     {user && modal?.kind === 'detail' && <ReportDetail key={modal.id} id={modal.id} user={user} close={close} open={openReport}
       edit={report => setModal({ kind: 'form', report })} read={read} mutate={mutate} changed={changed} />}

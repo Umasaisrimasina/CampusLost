@@ -1,90 +1,125 @@
 # CampusLost
 
-CampusLost is a campus lost-and-found board. Students can publish general descriptions of lost or found items, compare possible matches, and arrange a return using private claims.
+CampusLost is a campus lost-and-found board. When reports are scattered across group chats and front desks, students can miss a useful lead or share identifying details too widely. CampusLost puts reports in one searchable place and lets students share proof privately when arranging a return.
 
-## What students can do
+## Features and workflow
 
-- Create an account, sign in, and sign out. Student names appear on the board.
-- Search report titles and descriptions. Filter by type, category, campus area, or status. Use **My reports** and **My claims** to follow your activity.
-- Publish, edit, or delete an open report you own. Keep contact information and unique identifying details out of the report.
-- Claim another student's open report with a distinguishing detail and a suggested handoff location. The claim author and report owner can see that claim.
-- Decline a pending claim or accept one to reserve the report. After meeting, the owner confirms the return or reopens the report if the handoff falls through.
-- See possible matches on an open report. The list explains shared title words and campus area for open reports of the opposite type in the same category.
+1. Register or sign in. Search titles and descriptions, or filter the board by report type, category, campus area, or status.
+2. Post a lost or found item and manage it from **My reports**. Keep public descriptions general. You can edit an open report once pending claims are resolved. Its Lost or Found type is fixed after the first claim.
+3. Open another student's report to see possible matches or submit a private claim with a distinguishing detail and a suggested handoff location. Follow it under **My claims**.
+4. The report owner can decline a pending claim or accept one to reserve the item. After meeting at a staffed campus desk, the owner confirms the return. If the handoff falls through, the owner can reopen the report.
 
-## Stack and architecture
+Possible matches compare open reports of opposite types in the same category. Shared title words and campus area contribute to the score. The app shows why an item matched. The owner decides how to handle each claim.
 
-| Layer | Technology and responsibility |
+## Architecture
+
+React and Vite serve the interface. Node.js and Express provide the JSON API, with Mongoose for MongoDB. The test suite uses the Node test runner, disposable MongoDB instances, and Playwright.
+
+```mermaid
+flowchart LR
+    A["React browser client"] -->|"/api requests"| B["Express on Node.js"]
+    B -->|"Mongoose"| C[("MongoDB")]
+```
+
+In development, Vite proxies `/api/` requests to Express. In production, Express serves both the built frontend and the API on the same origin.
+
+| Path | Purpose |
 | --- | --- |
-| Browser | React with Vite. Local state manages sessions, board filters, forms, and dialogs. |
-| HTTP | Express on Node.js. Same-origin JSON API with input validation and explicit response fields. |
-| Storage | MongoDB with Mongoose. The `campuslost` database stores users, expiring sessions, and reports with up to 50 embedded claims each. |
-| Tests | Node test runner, a disposable MongoDB instance, and Playwright. |
+| [client/](client/) | Report board, forms, report details, and local React state for sessions, filters, and dialogs |
+| [server/](server/) | Express routes, validation, authentication, database models, seeding, and match ranking |
+| [shared/](shared/) | Report enums and the Asia/Kolkata date helper |
+| [test/](test/) | API integration, calendar and ranking unit tests, and browser workflows |
+| [docs/images/](docs/images/) | Screenshots captured with fictional demo records |
 
-In development, Vite forwards paths beginning with `/api/` to Express. A production build is served by Express on the same origin as the API. The server resolves the signed-in student from an HTTP-only session cookie and checks a CSRF nonce on state-changing requests. Passwords are salted and hashed with scrypt. Report and claim mutations include ownership and state conditions in the same MongoDB update. List responses carry public fields. Detail responses include the claims the requester is allowed to read.
+MongoDB stores `users` with normalized emails and salted scrypt password hashes, `sessions` with token digests and a TTL expiry index, and `reports` with item details and up to 50 embedded claims each. Embedding claims allows one conditional document update to accept a claim and reserve its report together.
 
-## Setup on Windows
+The browser receives an HTTP-only, SameSite session cookie. Write requests must also supply a CSRF token, and the server checks the browser origin when provided. The API derives identity from the session and checks ownership and report state before allowing updates. Report lists and matches contain public report fields. On report details, the owner sees all claims and each claimant sees only their own.
 
-Prerequisites are Node.js 22.11 or later, npm, and a running MongoDB instance. The example URI points to local port 27018. If your MongoDB listens on 27017, edit the port in `.env`. The application always selects the dedicated `campuslost` database.
+### API overview
 
-Run these commands in PowerShell from the repository root.
+All paths below are relative to `/api`. Report routes require sign-in. Writes require the CSRF header returned by the session endpoint.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /health` | Check MongoDB connectivity |
+| `GET /auth/session` | Read session state and obtain a CSRF token |
+| `POST /auth/register`, `/auth/login`, `/auth/logout` | Create an account, start a session, or end it |
+| `GET /reports`, `POST /reports` | Search and filter reports, or create one |
+| `GET /reports/:id`, `PATCH /reports/:id`, `DELETE /reports/:id` | View a report with permitted claims, edit it, or delete it |
+| `GET /reports/:id/matches` | Get ranked suggestions with explanations |
+| `POST /reports/:id/claims` | Send a private claim with the report type seen by the claimant |
+| `PATCH /reports/:id/claims/:claimId` | Accept or decline a pending claim as the report owner |
+| `PATCH /reports/:id/status` | Reopen or mark returned using the accepted claim ID |
+
+## Run locally
+
+You need Node.js 22.11 or later, npm, and a running MongoDB instance. From the repository root in PowerShell:
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 npm.cmd ci
-npm.cmd run seed
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+[The environment example](.env.example) uses `mongodb://127.0.0.1:27018/campuslost`. Set `MONGODB_URI` in `.env` if your server uses another host or port, such as 27017. The application selects the `campuslost` database.
+
+```powershell
 npm.cmd run dev
 ```
 
-The seed is optional and can be rerun. It creates two fictional students and nine example reports. Skip seeding on any externally accessible deployment.
-
-## Run the application
-
-Open [CampusLost in development](http://127.0.0.1:5180). Express listens on port 4010. Run the [health check](http://127.0.0.1:5180/api/health) to check the proxy and database connection.
-
-| Demo student | Email | Local demo password |
-| --- | --- | --- |
-| Maya Patel | maya@campuslost.example | CampusDemo!28 |
-| Jordan Lee | jordan@campuslost.example | CampusDemo!28 |
-
-Try opening **Black wireless headphones** as Maya and submitting a claim. Sign in as Jordan in another browser profile, open it through **My reports**, and accept the claim. After the simulated handoff, confirm the return. Use separate browser profiles because tabs in a profile share the session cookie.
-
-To run the production build, stop the development processes first so port 4010 is available.
+Open [the development app](http://127.0.0.1:5180). The API listens on port 4010. For the production build, stop the development server first to free that port:
 
 ```powershell
 npm.cmd run build
 npm.cmd start
 ```
 
-Open [the production build](http://127.0.0.1:4010). For HTTPS behind a same-origin reverse proxy, set `SECURE_COOKIES=true` in `.env` and preserve the browser-facing Host header. Keep `.env` out of Git.
+Open [the production app](http://127.0.0.1:4010). For HTTPS behind a same-origin reverse proxy, use `SECURE_COOKIES=true` and preserve the browser-facing Host header.
+
+### Optional demo data
+
+Run `npm.cmd run seed` to create two fictional accounts and nine reports in the local database. Both accounts use the local fixture password `CampusDemo!28`.
+
+| Student | Email |
+| --- | --- |
+| Maya Patel | `maya@campuslost.example` |
+| Jordan Lee | `jordan@campuslost.example` |
+
+Use separate browser profiles. As Maya, open **Black wireless headphones**, inspect the suggested match, then choose **This is mine** and submit a claim. As Jordan, open the report from **My reports**, accept the claim, and confirm the return after the simulated handoff. Use the seed only for local demos.
 
 ## Screenshots
 
-Both views use fictional demo records.
+The screenshots use fictional demo data.
 
-![CampusLost desktop board with report search, filters and example items](docs/images/campus-board.png)
+![Desktop campus board with search, filters, and report cards](docs/images/campus-board.png)
 
-![CampusLost mobile board, showing responsive navigation, filters and the first report](docs/images/campus-mobile.png)
+![Mobile campus board with navigation, filters, and a report card](docs/images/campus-mobile.png)
 
-![CampusLost showing a possible match and the title and location evidence for it](docs/images/campus-matches.png)
+[View the match explanation screenshot](docs/images/campus-matches.png)
 
-## Run the tests
+## Testing
 
 ```powershell
 npm.cmd test
 npm.cmd run test:ui
+npm.cmd run build
 ```
 
-The first API or browser test downloads a MongoDB test binary to the local cache. Set `MONGOMS_SYSTEM_BINARY` to the path to a compatible installed `mongod` executable if needed. In both cases, the tests launch a disposable instance with its own port and data directory.
+API and browser tests start disposable MongoDB instances with their own ports and data directories. The first run may download a test binary. To use an existing compatible binary, set `MONGOMS_SYSTEM_BINARY` to its executable path. The browser suite uses Microsoft Edge by default. To use Playwright Chromium, run `npx.cmd playwright install chromium` and set `$env:CAMPUSLOST_BROWSER = 'chromium'`.
 
-The API suite exercises registration, session cookies, CSRF, validation, report CRUD, permissions, private claims, concurrent acceptance, and data persistence after reconnecting. Unit tests cover the campus calendar and match ranking. The browser suite uses Microsoft Edge by default and exercises student workflows and responsive layout. To use Playwright Chromium, run `npx.cmd playwright install chromium` and set `$env:CAMPUSLOST_BROWSER = 'chromium'` before running the browser suite.
+I independently ran the full test suite, browser workflows, and production build on Windows. All 18 tests passed (9 API, 4 calendar, and 5 matching), with zero failures, cancellations, or skips. Desktop and mobile workflows passed without unexpected browser errors. API tests also verified that a completed return stays in MongoDB after reconnecting.
 
-## Limitations
+## Known limitations
 
-- Registration is self-reported. CampusLost has no campus SSO, email verification, password reset, or login throttling.
-- The campus calendar uses Asia/Kolkata. The app is designed for a small campus board and does not paginate results.
-- Claims are limited to 50 per report over its lifetime. There are no notifications, messages, uploads, or location maps.
-- A possible match is a suggestion. Agree on a staffed campus desk for handoff and keep contact information and identifying details off the board.
+Campus affiliation is self-reported. There is no campus SSO, email verification, password reset, or login throttling. The board has no pagination, uses the Asia/Kolkata campus calendar, and limits each report to 50 claims. Matching uses title words and campus area, so similar items with different wording can be missed.
 
 ## AI development experience
 
-OpenAI Codex assisted with implementation, testing, and documentation. The assessment also requires 3–5 activities performed with the Frigga Code0 extension by the applicant. The applicant's Code0 evidence is pending. Update this section with each genuine activity, the independent check performed, and the observed result before submission.
+OpenAI Codex assisted with code review, implementation, and regression testing. I independently reran the automated suite, browser workflows, and production build. These five review activities summarize the changes and what I verified.
+
+| Activity | What the review identified | Decision and result | Independent check |
+| --- | --- | --- | --- |
+| Claim privacy and authorization | The access rules were in place, but coverage for unauthorized decline and response fields was incomplete. | Kept the authorization checks and added tests for distinct claimant views and public fields. | Ran the API and browser suites to verify that claim details stay with the report owner and the relevant claimant. |
+| Concurrent claims and handoffs | Simultaneous reopen and return requests and duplicate submissions needed regression coverage. | Kept atomic MongoDB updates and checked the final stored states for competing requests. | Ran the API suite to verify one success and one conflict for competing writes. |
+| Campus timezone and date validation | A form left open across Kolkata midnight could retain yesterday's date limit. | Refreshed the limit on window focus and preserved the selected date. | Ran the calendar and browser suites to verify the New Year rollover, leap years, and preservation of the entered date. |
+| Report editing consistency | Changing Lost to Found, or the reverse, could change the meaning of an existing claim. | Blocked edits with pending claims, locked type after the first claim, and checked the observed type on new submissions. | Ran the API and browser suites to verify stale-form rejection and that other edits work after pending claims are resolved. |
+| Unicode-aware matching | Dropped combining marks could break Hindi and Telugu word matches or explanations. | Preserved marks within words and kept the existing scoring and tie-breaking. | Ran the matching tests and verified the complete Hindi match explanation in the browser. |

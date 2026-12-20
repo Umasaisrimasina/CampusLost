@@ -2,7 +2,7 @@ const ignoredWords = new Set(['and', 'at', 'for', 'in', 'of', 'on', 'the', 'to',
 const opposite = { lost: 'found', found: 'lost' }
 
 function titleWords(title) {
-  const words = title.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
+  const words = title.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? []
   return new Set(words.filter(word => word.length > 1 && !ignoredWords.has(word)))
 }
 
