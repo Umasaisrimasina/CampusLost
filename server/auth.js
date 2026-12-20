@@ -59,23 +59,48 @@ export function requireCsrf(req, res, next) {
   next()
 }
 
-async function attachUser(req) {
+async function attachUser(req, now) {
   const token = readNonce(req, sessionCookie)
   if (!token) return
   const session = await Session.findOne({
     digest: digest(token),
-    expiresAt: { $gt: new Date() }
+    expiresAt: { $gt: new Date(now()) }
   }).select('userId').lean()
   if (session) req.user = await User.findById(session.userId).select('name').lean()
 }
 
-export async function requireUser(req, res, next) {
-  await attachUser(req)
-  if (!req.user) fail(401, 'Sign in to continue.')
-  next()
+export function requireUser(now) {
+  return async (req, res, next) => {
+    await attachUser(req, now)
+    if (!req.user) fail(401, 'Sign in to continue.')
+    next()
+  }
 }
 
-export function authRoutes(secureCookies) {
+function limitLogins(now, { attempts = 10, windowMs = 60_000 } = {}) {
+  const counters = new Map()
+  const maxAddresses = 1024
+  let resetAt = 0
+
+  return (req, res, next) => {
+    const time = now()
+    if (time >= resetAt) {
+      counters.clear()
+      resetAt = time + windowMs
+    }
+    // Use the direct peer. Forwarded addresses are not trusted by this app.
+    const address = req.socket.remoteAddress
+    const count = counters.get(address)
+    if (count >= attempts || (count === undefined && counters.size >= maxAddresses)) {
+      res.set('Retry-After', String(Math.ceil((resetAt - time) / 1000)))
+      fail(429, 'Too many sign-in attempts. Please try again shortly.')
+    }
+    counters.set(address, (count ?? 0) + 1)
+    next()
+  }
+}
+
+export function authRoutes(secureCookies, now, loginRateLimit) {
   const router = Router()
   const cookieOptions = { httpOnly: true, sameSite: 'lax', secure: secureCookies, path: '/' }
 
@@ -96,7 +121,7 @@ export function authRoutes(secureCookies) {
     await Session.create({
       digest: digest(token),
       userId: user._id,
-      expiresAt: new Date(Date.now() + sessionAge)
+      expiresAt: new Date(now() + sessionAge)
     })
     res.cookie(sessionCookie, token, { ...cookieOptions, maxAge: sessionAge })
     sessionResponse(req, res, user, status, true)
@@ -114,7 +139,7 @@ export function authRoutes(secureCookies) {
   }
 
   router.get('/session', async (req, res) => {
-    await attachUser(req)
+    await attachUser(req, now)
     sessionResponse(req, res, req.user)
   })
 
@@ -130,7 +155,7 @@ export function authRoutes(secureCookies) {
     }
   })
 
-  router.post('/login', requireCsrf, async (req, res) => {
+  router.post('/login', requireCsrf, limitLogins(now, loginRateLimit), async (req, res) => {
     const { email, password } = credentials(req.body, false)
     const user = await User.findOne({ email }).select('name +passwordHash').lean()
     const valid = await checkPassword(password, user?.passwordHash ?? fallbackHash)

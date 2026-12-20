@@ -5,7 +5,7 @@ CampusLost is a campus lost-and-found board. When reports are scattered across g
 ## Features and workflow
 
 1. Register or sign in. Search titles and descriptions, or filter the board by report type, category, campus area, or status.
-2. Post a lost or found item and manage it from **My reports**. Keep public descriptions general. You can edit an open report once pending claims are resolved. Its Lost or Found type is fixed after the first claim.
+2. Post a lost or found item and manage it from **My reports**. Keep public descriptions general. You can edit an open report once pending claims are resolved. Its Lost or Found type is fixed after the first claim. Deleting an open report also removes its claims and the entry from claimants' **My claims**. Reserved and returned reports cannot be deleted.
 3. Open another student's report to see possible matches or submit a private claim with a distinguishing detail and a suggested handoff location. Follow it under **My claims**.
 4. The report owner can decline a pending claim or accept one to reserve the item. After meeting at a staffed campus desk, the owner confirms the return. If the handoff falls through, the owner can reopen the report.
 
@@ -35,6 +35,8 @@ MongoDB stores `users` with normalized emails and salted scrypt password hashes,
 
 The browser receives an HTTP-only, SameSite session cookie. Write requests must also supply a CSRF token, and the server checks the browser origin when provided. The API derives identity from the session and checks ownership and report state before allowing updates. Report lists and matches contain public report fields. On report details, the owner sees all claims and each claimant sees only their own.
 
+The login endpoint allows up to 10 attempts per directly connected IP per one-minute fixed window after the CSRF check. It returns HTTP 429 with `Retry-After` before checking credentials when the limit is reached.
+
 ### API overview
 
 All paths below are relative to `/api`. Report routes require sign-in. Writes require the CSRF header returned by the session endpoint.
@@ -45,7 +47,7 @@ All paths below are relative to `/api`. Report routes require sign-in. Writes re
 | `GET /auth/session` | Read session state and obtain a CSRF token |
 | `POST /auth/register`, `/auth/login`, `/auth/logout` | Create an account, start a session, or end it |
 | `GET /reports`, `POST /reports` | Search and filter reports, or create one |
-| `GET /reports/:id`, `PATCH /reports/:id`, `DELETE /reports/:id` | View a report with permitted claims, edit it, or delete it |
+| `GET /reports/:id`, `PATCH /reports/:id`, `DELETE /reports/:id` | View permitted claim details, edit an eligible report, or delete an owned open report and its claims |
 | `GET /reports/:id/matches` | Get ranked suggestions with explanations |
 | `POST /reports/:id/claims` | Send a private claim with the report type seen by the claimant |
 | `PATCH /reports/:id/claims/:claimId` | Accept or decline a pending claim as the report owner |
@@ -106,20 +108,22 @@ npm.cmd run build
 
 API and browser tests start disposable MongoDB instances with their own ports and data directories. The first run may download a test binary. To use an existing compatible binary, set `MONGOMS_SYSTEM_BINARY` to its executable path. The browser suite uses Microsoft Edge by default. To use Playwright Chromium, run `npx.cmd playwright install chromium` and set `$env:CAMPUSLOST_BROWSER = 'chromium'`.
 
-I independently ran the full test suite, browser workflows, and production build on Windows. All 18 tests passed (9 API, 4 calendar, and 5 matching), with zero failures, cancellations, or skips. Desktop and mobile workflows passed without unexpected browser errors. API tests also verified that a completed return stays in MongoDB after reconnecting.
+I independently ran the full automated suite before the café regression was strengthened. All 26 tests passed (15 API, 4 calendar, and 7 matching), with zero failures or skips. I also verified the desktop and mobile browser workflows and the production build. The API suite checks that a completed return persists in MongoDB after reconnecting.
+
+After the regression was strengthened, Codex ran all 27 tests (15 API, 4 calendar, and 8 matching) with zero failures or skips. The desktop and mobile browser workflows and the production build also passed in that run.
 
 ## Known limitations
 
-Campus affiliation is self-reported. There is no campus SSO, email verification, password reset, or login throttling. The board has no pagination, uses the Asia/Kolkata campus calendar, and limits each report to 50 claims. Matching uses title words and campus area, so similar items with different wording can be missed.
+- Campus affiliation is self-reported. The app has no campus SSO, email verification, or password reset.
+- Login counters are held in memory per server process. They reset on restart, are not shared across instances, and count clients behind the same reverse proxy or NAT together. The server ignores forwarded IP headers. The limiter tracks up to 1,024 addresses per window and asks new addresses to retry if it reaches capacity.
+- Concurrent ordinary edits use last-write-wins when they write the same fields. Claim and handoff transitions use conditional updates.
+- The board has no pagination, uses the Asia/Kolkata campus calendar, and limits each report to 50 claims.
+- Matching can miss similar items with different wording. Reports in the same category can match on area alone, including the broad **Other Campus Area** option, so review the reason before claiming.
 
 ## AI development experience
 
-OpenAI Codex assisted with code review, implementation, and regression testing. I independently reran the automated suite, browser workflows, and production build. These five review activities summarize the changes and what I verified.
+OpenAI Codex assisted with the original implementation and regression coverage. I later used the Frigga CodeZero (Code0) VS Code extension with Codex selected as its AI provider for three development reviews.
 
-| Activity | What the review identified | Decision and result | Independent check |
-| --- | --- | --- | --- |
-| Claim privacy and authorization | The access rules were in place, but coverage for unauthorized decline and response fields was incomplete. | Kept the authorization checks and added tests for distinct claimant views and public fields. | Ran the API and browser suites to verify that claim details stay with the report owner and the relevant claimant. |
-| Concurrent claims and handoffs | Simultaneous reopen and return requests and duplicate submissions needed regression coverage. | Kept atomic MongoDB updates and checked the final stored states for competing requests. | Ran the API suite to verify one success and one conflict for competing writes. |
-| Campus timezone and date validation | A form left open across Kolkata midnight could retain yesterday's date limit. | Refreshed the limit on window focus and preserved the selected date. | Ran the calendar and browser suites to verify the New Year rollover, leap years, and preservation of the entered date. |
-| Report editing consistency | Changing Lost to Found, or the reverse, could change the meaning of an existing claim. | Blocked edits with pending claims, locked type after the first claim, and checked the observed type on new submissions. | Ran the API and browser suites to verify stale-form rejection and that other edits work after pending claims are resolved. |
-| Unicode-aware matching | Dropped combining marks could break Hindi and Telugu word matches or explanations. | Preserved marks within words and kept the existing scoring and tie-breaking. | Ran the matching tests and verified the complete Hindi match explanation in the browser. |
+1. **Authentication and sessions.** I reviewed how the app limits sign-in attempts, hashes passwords, validates CSRF tokens, expires sessions, and sets HTTP-only cookies. CodeZero suggested tests for salt uniqueness, mismatched CSRF tokens, and session rotation. It also flagged shared proxy addresses and registration throttling as deployment considerations. All four existing authentication tests passed in my independent run. The suggestions remain follow-up work.
+2. **MongoDB and claim authorization.** I checked who can read or act on a claim and how competing updates are handled. CodeZero reviewed claim privacy, cross-report authorization, conditional MongoDB updates, concurrent acceptance, and editing restrictions. It suggested checking the 50-claim limit and deletion confirmation messaging. The existing authorization, privacy, and concurrency tests passed in my independent run. The claim workflow stayed as implemented.
+3. **Unicode-aware matching.** I reviewed normalization, Hindi and Telugu word handling, duplicate words, scoring, tie-breaking, and area-only suggestions. CodeZero spotted a composed `café` in the test candidate that could mask a normalization defect and recommended a decomposed-only candidate. All seven existing matching tests passed in my independent run. The follow-up regression now checks the decomposed-only title separately from duplicate-word scoring, with the same matching logic.

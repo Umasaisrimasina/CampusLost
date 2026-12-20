@@ -24,11 +24,18 @@ after(async () => {
   await mongo?.stop()
 })
 
-function visitor() {
+async function testApp(t, options) {
+  const listener = createApp(options).listen(0, '127.0.0.1')
+  t.after(() => new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve())))
+  await once(listener, 'listening')
+  return `http://127.0.0.1:${listener.address().port}`
+}
+
+function visitor(origin = base) {
   let csrfToken
   const cookies = new Map()
   return async (method, path, { body, status = 200, csrf = true, headers = {} } = {}) => {
-    const response = await fetch(base + '/api' + path, {
+    const response = await fetch(origin + '/api' + path, {
       method,
       headers: {
         cookie: [...cookies].map(([key, value]) => key + '=' + value).join('; '),
@@ -49,7 +56,7 @@ function visitor() {
       method + ' ' + path + ' returned ' + response.status + ', expected ' + allowedStatuses.join(' or ') +
       (data?.error ? ': ' + data.error : ''))
     if (data?.csrfToken) csrfToken = data.csrfToken
-    return { data, setCookies, status: response.status }
+    return { data, setCookies, status: response.status, headers: response.headers }
   }
 }
 
@@ -104,6 +111,15 @@ function assertNoPrivateClaimData(response, claims) {
   }
 }
 
+function assertSessionCookie(cookies, secure) {
+  const session = cookies.find(cookie => cookie.startsWith('campuslost_session='))
+  assert.ok(session, 'Expected the session cookie')
+  const attributes = session.split(';').slice(1).map(attribute => attribute.trim().toLowerCase())
+  assert.ok(attributes.includes('httponly'))
+  assert.ok(attributes.includes('samesite=lax'))
+  assert.equal(attributes.includes('secure'), secure)
+}
+
 test('authentication protects reports and validates CSRF and credentials', async () => {
   const request = visitor()
   const details = account('Noor Patel')
@@ -115,7 +131,7 @@ test('authentication protects reports and validates CSRF and credentials', async
   await request('POST', '/auth/register', { body: { ...details, password: 'tiny' }, status: 400 })
   const { data, setCookies } = await request('POST', '/auth/register', { body: details, status: 201 })
   assert.deepEqual(Object.keys(data.user).sort(), ['id', 'name'])
-  assert.ok(setCookies.some(cookie => /HttpOnly/i.test(cookie) && /SameSite=(Lax|Strict)/i.test(cookie)))
+  assertSessionCookie(setCookies, false)
   assert.equal((await request('GET', '/auth/session')).data.user.id, data.user.id)
 
   const stored = await mongoose.connection.collection('users').findOne({ email: details.email })
@@ -130,6 +146,62 @@ test('authentication protects reports and validates CSRF and credentials', async
   await request('POST', '/auth/logout', { body: {} })
   await request('GET', '/reports', { status: 401 })
   assert.equal((await request('GET', '/auth/session')).data.user, null)
+})
+
+test('login rate limit ignores forwarded addresses and recovers at the window boundary', async t => {
+  let time = Date.now()
+  const origin = await testApp(t, { now: () => time, loginRateLimit: { attempts: 2, windowMs: 1500 } })
+  const request = visitor(origin)
+  const details = account('Rate Check Student')
+  await request('GET', '/auth/session')
+  await request('POST', '/auth/register', { body: details, status: 201 })
+  const login = { email: details.email, password: details.password }
+  for (const index of [1, 2]) {
+    await request('POST', '/auth/login', {
+      body: { ...login, password: 'Incorrect!987' },
+      headers: { 'X-Forwarded-For': `192.0.2.${index}` },
+      status: 401
+    })
+  }
+  const blocked = await request('POST', '/auth/login', {
+    body: login, headers: { 'X-Forwarded-For': '192.0.2.3' }, status: 429
+  })
+  assert.equal(blocked.headers.get('retry-after'), '2')
+  time += 1499
+  const lastMillisecond = await request('POST', '/auth/login', { body: login, status: 429 })
+  assert.equal(lastMillisecond.headers.get('retry-after'), '1')
+  time += 1
+  const recovered = await request('POST', '/auth/login', { body: login })
+  assert.ok(recovered.data.user)
+  assert.equal(recovered.headers.get('retry-after'), null)
+})
+
+test('expired sessions are rejected while MongoDB still holds the session document', async t => {
+  let time = Date.now()
+  const request = visitor(await testApp(t, { now: () => time }))
+  await request('GET', '/auth/session')
+  const { data } = await request('POST', '/auth/register', { body: account('Expiry Check Student'), status: 201 })
+  await request('GET', '/reports')
+  const sessions = mongoose.connection.collection('sessions')
+  const session = await sessions.findOne({ userId: new mongoose.Types.ObjectId(data.user.id) })
+  assert.ok(session)
+  // Advance only the app clock. MongoDB's TTL monitor still sees a future expiry.
+  time = session.expiresAt.getTime()
+  await request('GET', '/reports', { status: 401 })
+  assert.equal((await request('GET', '/auth/session')).data.user, null)
+  assert.ok(await sessions.findOne({ _id: session._id }))
+})
+
+test('HTTPS configuration marks the session cookie Secure', async t => {
+  const origin = await testApp(t, { secureCookies: true })
+  const request = visitor(origin)
+  await request('GET', '/auth/session')
+  const { setCookies } = await request('POST', '/auth/register', {
+    body: account('Secure Cookie Student'),
+    headers: { Origin: origin.replace('http:', 'https:') },
+    status: 201
+  })
+  assertSessionCookie(setCookies, true)
 })
 
 test('report CRUD rejects invalid input and edits from another student', async () => {
@@ -166,6 +238,53 @@ test('report CRUD rejects invalid input and edits from another student', async (
   await request('GET', path, { status: 404 })
   await request('PATCH', path, { body: { title: 'A missing report' }, status: 404 })
   await other('POST', path + '/claims', { body: claimBody('grey', report.type), status: 404 })
+})
+
+test('invalid calendar dates cannot create a report or replace its stored date', async () => {
+  const { request, user } = await register('Calendar Check Student')
+  const reports = mongoose.connection.collection('reports')
+  const owner = { 'owner.id': new mongoose.Types.ObjectId(user.id) }
+  const report = await create(request)
+  for (const date of ['2026-04-31', '1900-02-29']) {
+    await request('POST', '/reports', { body: draft({ date }), status: 400 })
+    assert.equal(await reports.countDocuments(owner), 1)
+    await request('PATCH', reportPath(report), { body: { date }, status: 400 })
+    assert.equal((await storedReport(report)).date, report.date)
+  }
+})
+
+test('open report deletion removes embedded claims and the My claims entry', async () => {
+  const { request: owner } = await register('Deletion Check Owner')
+  const { request: claimant } = await register('Deletion Check Claimant')
+  const report = await create(owner)
+  const path = reportPath(report)
+  await claimant('POST', path + '/claims', { body: claimBody('silver'), status: 201 })
+  assert.equal((await storedReport(report)).claims.length, 1)
+  const myClaims = async () => (await claimant('GET', '/reports?view=claims')).data.reports
+  assert.ok((await myClaims()).some(entry => entry.id === report.id))
+  await owner('DELETE', path, { status: 204 })
+  assert.equal(await storedReport(report), null)
+  assert.ok(!(await myClaims()).some(entry => entry.id === report.id))
+  await claimant('GET', path, { status: 404 })
+})
+
+test('claim decisions cannot change a claim on another report owned by the same student', async () => {
+  const { request: owner } = await register('Cross Report Owner')
+  const { request: claimant } = await register('Cross Report Claimant')
+  const first = await create(owner)
+  const second = await create(owner)
+  await claimant('POST', reportPath(first) + '/claims', { body: claimBody('orange'), status: 201 })
+  const { data } = await claimant('POST', reportPath(second) + '/claims', { body: claimBody('blue'), status: 201 })
+  const [beforeFirst, beforeSecond] = await Promise.all([storedReport(first), storedReport(second)])
+  const wrongPath = claimPath(first, data.report.claims[0])
+  for (const action of ['accept', 'decline']) {
+    await owner('PATCH', wrongPath, { body: { action }, status: 409 })
+    const [afterFirst, afterSecond] = await Promise.all([storedReport(first), storedReport(second)])
+    assert.deepEqual(afterFirst, beforeFirst)
+    assert.deepEqual(afterSecond, beforeSecond)
+    assert.equal(afterFirst.claims[0].status, 'pending')
+    assert.equal(afterSecond.claims[0].status, 'pending')
+  }
 })
 
 test('private claims enforce ownership, privacy and simultaneous acceptance', async () => {

@@ -61,6 +61,30 @@ test('ranking excludes closed, same-type, different-category and unrelated repor
   assert.deepEqual(rankMatches({ ...source, status: 'returned' }, [candidate('open')]), [])
 })
 
+test('ranking matches composed café against a decomposed-only title', () => {
+  const lost = { ...source, title: 'Café' }
+  const found = candidate('cafe', { title: 'CAFE\u0301', area: 'Science Block' })
+  assert.deepEqual(rankMatches(lost, [found]), [
+    { report: found, score: 2, reasons: ['Shared title words: café'] }
+  ])
+})
+
+test('ranking counts repeated normalized café spellings once', () => {
+  const lost = { ...source, title: 'Café' }
+  const found = candidate('repeated-cafe', { title: 'café CAFE\u0301 café!', area: 'Science Block' })
+  assert.deepEqual(rankMatches(lost, [found]), [
+    { report: found, score: 2, reasons: ['Shared title words: café'] }
+  ])
+})
+
+test('unrelated titles in Other Campus Area can match on location alone', () => {
+  const lost = { ...source, title: 'Calculator', area: 'Other Campus Area' }
+  const found = candidate('charger', { title: 'Charger', area: 'Other Campus Area' })
+  assert.deepEqual(rankMatches(lost, [found]), [
+    { report: found, score: 1, reasons: ['Same campus area: Other Campus Area'] }
+  ])
+})
+
 test('ranking breaks score ties by newest report and then ID, capped at five', () => {
   const oldest = candidate('0', { createdAt: '2026-01-01' })
   const newer = ['g', 'f', 'e', 'd', 'c', 'b', 'a'].map(id => candidate(id, { createdAt: '2026-01-02' }))

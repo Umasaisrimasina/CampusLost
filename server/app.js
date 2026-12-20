@@ -8,7 +8,7 @@ import { reportsRouter } from './reports.js'
 const clientDirectory = fileURLToPath(new URL('../client/dist/', import.meta.url))
 const clientEntry = fileURLToPath(new URL('../client/dist/index.html', import.meta.url))
 
-export function createApp({ secureCookies = false, serveClient = false } = {}) {
+export function createApp({ secureCookies = false, serveClient = false, now = Date.now, loginRateLimit } = {}) {
   const app = express()
   app.disable('x-powered-by')
   app.set('secure cookies', secureCookies)
@@ -21,8 +21,8 @@ export function createApp({ secureCookies = false, serveClient = false } = {}) {
     const connected = mongoose.connection.readyState === 1
     res.status(connected ? 200 : 503).json({ connected })
   })
-  app.use('/api/auth', authRoutes(secureCookies))
-  app.use('/api/reports', requireUser, reportsRouter)
+  app.use('/api/auth', authRoutes(secureCookies, now, loginRateLimit))
+  app.use('/api/reports', requireUser(now), reportsRouter)
   app.use('/api', (req, res) => res.status(404).json({ error: 'API endpoint not found.' }))
 
   if (serveClient && existsSync(clientEntry)) {
